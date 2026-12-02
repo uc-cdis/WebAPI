@@ -33,6 +33,7 @@ import org.springframework.web.context.WebApplicationContext;
 import javax.annotation.PostConstruct;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +62,15 @@ public class PermissionService {
 
     @Value("#{!'${security.provider}'.equals('DisabledSecurity')}")
     private boolean securityEnabled;
+
+    @Value("${security.ohdsi.custom.authorization.mode}")
+    private String authorizationMode;
+
+    // TODO - add something like @Value("${security.ohdsi.custom.authorization.teamProjectsPrefix}") to make this configurable
+    private String teamProjectsPrefix = "/gwas_projects/";
+
+	@Value("${security.defaultGlobalReadPermissions}")
+	private boolean defaultGlobalReadPermissions;
 
     private final EntityGraph PERMISSION_ENTITY_GRAPH = EntityGraphUtils.fromAttributePaths("rolePermissions", "rolePermissions.role");
 
@@ -91,11 +101,29 @@ public class PermissionService {
     private void postConstruct() {
 
         this.repositories = new Repositories(appContext);
+        logger.info("PermissionService - AUTHORIZATION_MODE === '{}'", this.authorizationMode);
 
         // Migrated from Atlas security. Is it still required?
         for (Source source : sourceRepository.findAll()) {
             sourcePermissionSchema.addSourceUserRole(source);
-        }
+            // validate that only teamproject roles have the "cohortdefinition:*:generate:%s:get"
+            // permission if authorizationMode is "teamproject":
+            if (this.authorizationMode.equals("teamproject")) {
+                String permissionToCheck = String.format("cohortdefinition:*:generate:%s:get", source.getSourceKey());
+                logger.info("PermissionService - checking permission === '{}'", permissionToCheck);
+                List<String> notTeamProjectRoleNames  = finaAllRolesHavingPermissions(Collections.singletonList(permissionToCheck)).stream()
+                                    .filter(r -> !r.getName().startsWith(this.teamProjectsPrefix))
+                                    .map(RoleEntity::getName).collect(Collectors.toList());
+
+                if (notTeamProjectRoleNames.size() > 0) {
+                    String errorText = String.format("Invalid permission configuration found for permission [%s]. When 'teamproject' authorization mode is selected, "+
+                        "the [%s] permission needs to be assigned to teamproject roles ONLY and NOT to other roles. Other roles found attached to this permission: %s",
+                        permissionToCheck, permissionToCheck, notTeamProjectRoleNames);
+                    logger.error(errorText);
+                    throw new RuntimeException(errorText);
+                }
+            }
+        }        
     }
 
     public List<RoleEntity> suggestRoles(String roleSearch) {
@@ -121,8 +149,21 @@ public class PermissionService {
             .getReturnType();
         CommonEntity entity = (CommonEntity) entityRepository.getOne((Serializable) conversionService.convert(entityId, idClazz));
 
-        if (!isCurrentUserOwnerOf(entity)) {
-            throw new UnauthorizedException();
+        if (this.authorizationMode.equals("teamproject")) {
+            // in teamproject mode, it is sufficient if the team has ALL write permission to this entity,
+            // as entity ownership and maintenance is a shared responsibility within a team:
+            RoleEntity teamProjectRole = this.permissionManager.getCurrentTeamProjectRoleForCurrentUser();
+            boolean teamHasWriteAccess = roleHasAccess(teamProjectRole, entity, AccessType.WRITE);
+            if (!teamHasWriteAccess) {
+                logger.error("Permission denied: teamProject {} does not have write access to the entity {}",
+                    teamProjectRole.getName(), entity.getId());
+                throw new UnauthorizedException();
+            }
+        } else {
+            // default validation: current **user** should be owner:
+            if (!isCurrentUserOwnerOf(entity)) {
+                throw new UnauthorizedException();
+            }
         }
     }
 
@@ -189,7 +230,8 @@ public class PermissionService {
                 Subject subject = SecurityUtils.getSubject();
                 String login = this.permissionManager.getSubjectName();
                 UserSimpleAuthorizationInfo authorizationInfo = this.permissionManager.getAuthorizationInfo(login);
-                if (Objects.equals(authorizationInfo.getUserId(), entity.getCreatedBy().getId())) {
+                if (!this.authorizationMode.equals("teamproject") &&
+                Objects.equals(authorizationInfo.getUserId(), entity.getCreatedBy().getId())) {
                     hasAccess = true; // the role is the one that created the artifact
                 } else {
                     EntityType entityType = entityPermissionSchemaResolver.getEntityType(entity.getClass());
@@ -198,6 +240,21 @@ public class PermissionService {
                 }
             } catch (Exception e) {
                 logger.error("Error getting user roles and permissions", e);
+                throw new RuntimeException(e);
+            }
+        }
+        return hasAccess;
+    }
+
+    public boolean roleHasAccess(RoleEntity role, CommonEntity entity, AccessType accessType) {
+        boolean hasAccess = false;
+        if (securityEnabled) {
+            try {
+                EntityType entityType = entityPermissionSchemaResolver.getEntityType(entity.getClass());
+                List<Permission> permsToCheck = getEntityPermissions(entityType, entity.getId(), accessType);
+                hasAccess = permsToCheck.stream().allMatch(p -> role.isPermitted(p));
+            } catch (Exception e) {
+                logger.error("Error getting and verifying role's permissions", e);
                 throw new RuntimeException(e);
             }
         }
@@ -227,4 +284,25 @@ public class PermissionService {
     public boolean isSecurityEnabled() {
       return this.securityEnabled;
     }
+
+		// Use this key for cache (asset lists) that may be associated to a user or shared across users.
+        // TODO - remove method? Does not seem to be used anywhere...
+		public String getAssetListCacheKey() {
+            if (this.authorizationMode.equals("teamproject")) {
+                RoleEntity teamProjectRole = this.permissionManager.getCurrentTeamProjectRoleForCurrentUser();
+                return "user:" + permissionManager.getSubjectName() + "/teamProjectRole:" +  teamProjectRole;
+            } else if (this.isSecurityEnabled() && !defaultGlobalReadPermissions) 
+				return permissionManager.getSubjectName();
+			else
+				return "ALL_USERS";
+		}
+		
+		// use this cache key when the cache is associated to a user
+		public String getSubjectCacheKey() {
+            if (this.authorizationMode.equals("teamproject")) {
+                RoleEntity teamProjectRole = this.permissionManager.getCurrentTeamProjectRoleForCurrentUser();
+                return "user:" + permissionManager.getSubjectName() + "/teamProjectRole:" +  teamProjectRole;
+            }
+			return this.isSecurityEnabled() ? permissionManager.getSubjectName() : "ALL_USERS";
+		}
 }

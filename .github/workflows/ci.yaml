@@ -30,7 +30,7 @@ jobs:
             java-version: 8
 
       - name: Maven cache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
             # Cache gradle directories
             path: ~/.m2
@@ -43,8 +43,7 @@ jobs:
         run: mvn -B -DskipTests=true -DskipUnitTests=true -P${{ env.MAVEN_PROFILE }} package
 
       - name: Test
-        # Skipping unit and integration tests for now, because they keep failing.
-        run: mvn -B -DskipUnitTests=true -DskipITtests=true -P${{ env.MAVEN_PROFILE }} test
+        run: mvn -B -P${{ env.MAVEN_PROFILE }} test
 
   # Check that the docker image builds correctly
   # Push to ohdsi/atlas:master for commits on master.
@@ -58,7 +57,7 @@ jobs:
       - uses: actions/checkout@v2
 
       - name: Cache Docker layers
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: /tmp/.buildx-cache
           key: ${{ runner.os }}-buildx-${{ github.sha }}

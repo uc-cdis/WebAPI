@@ -7,6 +7,8 @@ import org.ohdsi.sql.SqlTranslate;
 import org.ohdsi.webapi.common.SourceMapKey;
 import org.ohdsi.webapi.service.AbstractDaoService;
 import org.ohdsi.webapi.shiro.management.datasource.SourceAccessor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,12 +19,34 @@ import org.springframework.transaction.support.TransactionCallbackWithoutResult;
 import javax.annotation.PostConstruct;
 import java.util.*;
 import java.util.stream.Collectors;
+import javax.cache.CacheManager;
+import javax.cache.configuration.MutableConfiguration;
+import org.ohdsi.webapi.util.CacheHelper;
+import org.springframework.boot.autoconfigure.cache.JCacheManagerCustomizer;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.stereotype.Component;
 
 @Service
 public class SourceService extends AbstractDaoService {
 
-    private static Collection<Source> cachedSources = null;
+    private final Logger logger = LoggerFactory.getLogger(SourceService.class);
+	@Component
+	public static class CachingSetup implements JCacheManagerCustomizer {
 
+		public static final String SOURCE_LIST_CACHE = "sourceList";
+
+		@Override
+		public void customize(CacheManager cacheManager) {
+			// Evict when a cohort definition is created or updated, or permissions, or tags
+			if (!CacheHelper.getCacheNames(cacheManager).contains(SOURCE_LIST_CACHE)) {
+				cacheManager.createCache(SOURCE_LIST_CACHE, new MutableConfiguration<Object, List<Source>>()
+					.setTypes(Object.class, (Class<List<Source>>) (Class<?>) List.class)
+					.setStoreByValue(false)
+					.setStatisticsEnabled(true));
+			}
+		}
+	}
     @Value("${jasypt.encryptor.enabled}")
     private boolean encryptorEnabled;
 
@@ -77,15 +101,13 @@ public class SourceService extends AbstractDaoService {
         }
     }
 
-    public Collection<Source> getSources() {
+	@Cacheable(cacheNames = CachingSetup.SOURCE_LIST_CACHE)
+	public Collection<Source> getSources() {
 
-        if (cachedSources == null) {
-            List<Source> sources = sourceRepository.findAll();
-            Collections.sort(sources, new SortByKey());
-            cachedSources = sources;
-        }
-        return cachedSources;
-    }
+		List<Source> sources = sourceRepository.findAll();
+		Collections.sort(sources, new SortByKey());
+		return sources;
+	}
 
     public Source findBySourceKey(final String sourceKey) {
 
@@ -104,13 +126,16 @@ public class SourceService extends AbstractDaoService {
 
     public void checkConnection(Source source) {
 
-        final JdbcTemplate jdbcTemplate = getSourceJdbcTemplate(source);
-        jdbcTemplate.execute(SqlTranslate.translateSql("select 1;", source.getSourceDialect()).replaceAll(";$", ""));
+        if (source.isCheckConnection()) {
+            final JdbcTemplate jdbcTemplate = getSourceJdbcTemplate(source);
+            jdbcTemplate.execute(SqlTranslate.translateSql("select 1;", source.getSourceDialect()).replaceAll(";$", ""));
+        }
     }
 
     public Source getPrioritySourceForDaimon(SourceDaimon.DaimonType daimonType) {
 
         List<Source> sourcesByDaimonPriority = sourceRepository.findAllSortedByDiamonPrioirty(daimonType);
+        logger.debug("Found {} sources for daimon type {}.", sourcesByDaimonPriority.size(), daimonType.name());
 
         for (Source source : sourcesByDaimonPriority) {
             if (!(sourceAccessor.hasAccess(source) && connectionAvailability.computeIfAbsent(source, this::checkConnectionSafe))) {
@@ -118,6 +143,7 @@ public class SourceService extends AbstractDaoService {
             }
             return source;
         }
+        logger.debug("Found NO sources that have access.");
 
         return null;
     }
@@ -127,7 +153,8 @@ public class SourceService extends AbstractDaoService {
         class SourceValidator {
             private Map<Integer, Boolean> checkedSources = new HashMap<>();
 
-            private boolean isSourceAvaialble(Source source) {
+            private boolean isSourceAvailable(Source source) {
+                logger.debug("Checking source access via isSourceAvailable...");
                 return checkedSources.computeIfAbsent(source.getSourceId(),
                         v -> sourceAccessor.hasAccess(source) && connectionAvailability.computeIfAbsent(source, SourceService.this::checkConnectionSafe));
             }
@@ -138,7 +165,8 @@ public class SourceService extends AbstractDaoService {
         Arrays.asList(SourceDaimon.DaimonType.values()).forEach(d -> {
 
             List<Source> sources = sourceRepository.findAllSortedByDiamonPrioirty(d);
-            Optional<Source> source = sources.stream().filter(sourceValidator::isSourceAvaialble)
+            logger.debug("Found {} sources.", sources.size());
+            Optional<Source> source = sources.stream().filter(sourceValidator::isSourceAvailable)
                     .findFirst();
             source.ifPresent(s -> priorityDaimons.put(d, s));
         });
@@ -158,17 +186,19 @@ public class SourceService extends AbstractDaoService {
         return new SourceInfo(source);
     }
 
-    public void invalidateCache() {
-
-        this.cachedSources = null;
-    }
+	@CacheEvict(cacheNames = CachingSetup.SOURCE_LIST_CACHE, allEntries = true)
+	public void invalidateCache() {
+	}
 
     private boolean checkConnectionSafe(Source source) {
 
         try {
             checkConnection(source);
+            logger.debug("Connection worked.");
             return true;
         } catch (CannotGetJdbcConnectionException ex) {
+            logger.debug("Connection failed: {}", ex.getMessage());
+            ex.printStackTrace();
             return false;
         }
     }
